@@ -13,6 +13,14 @@ import type {
 } from '../types';
 import { computeGradeAndBand } from '../utils/validateTest';
 
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash-lite',
+];
+
 export async function checkApiHealth(): Promise<ApiHealthStatus> {
   try {
     const res = await fetch('/api/health', { cache: 'no-store' });
@@ -40,13 +48,23 @@ export async function checkApiHealth(): Promise<ApiHealthStatus> {
 
 async function parseErrorMessage(res: Response): Promise<string> {
   try {
-    const data = (await res.json()) as { error?: string };
-    if (data?.error) return data.error;
+    const data = (await res.json()) as { error?: unknown; message?: string };
+    if (typeof data?.error === 'string' && data.error.trim()) return data.error;
+    if (data?.error && typeof data.error === 'object') {
+      const nested = data.error as { message?: string; status?: string };
+      if (typeof nested.message === 'string' && nested.message.trim()) {
+        return nested.message;
+      }
+      if (typeof nested.status === 'string' && nested.status.trim()) {
+        return nested.status;
+      }
+    }
+    if (typeof data?.message === 'string' && data.message.trim()) return data.message;
   } catch {
-    // ignore JSON error
+    // ignore JSON parse errors
   }
   if (res.status === 413) return 'Upload too large (HTTP 413). Use Compact preset or Two-Step Notes Mode.';
-  if (res.status === 401) return 'Invalid or missing app passcode (HTTP 401). Check Settings.';
+  if (res.status === 401 || res.status === 403) return 'Invalid or unauthorized API key (HTTP 401/403).';
   if (res.status === 429) return 'AI quota or rate limit reached (HTTP 429). Wait a minute and retry.';
   if (res.status === 504) return 'Request timed out (HTTP 504). Try fewer pages or Two-Step Notes Mode.';
   return `Server error (HTTP ${res.status}).`;
@@ -59,8 +77,9 @@ async function callByokVision(args: {
   images?: Array<{ dataUrl: string; mimeType: string }>;
 }): Promise<string> {
   const { byok, systemPrompt, userPrompt, images = [] } = args;
-  if (!byok.apiKey.trim()) {
-    throw new Error('BYOK API key is empty. Enter a key in Settings or disable BYOK.');
+  const apiKey = byok.apiKey.trim();
+  if (!apiKey) {
+    throw new Error('BYOK API key is empty. Paste and save your Gemini key in Settings.');
   }
 
   if (byok.provider === 'gemini') {
@@ -74,21 +93,50 @@ async function callByokVision(args: {
         },
       });
     }
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(byok.model || 'gemini-2.5-flash')}:generateContent?key=${encodeURIComponent(byok.apiKey.trim())}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
-      }),
-    });
-    if (!res.ok) throw new Error(await parseErrorMessage(res));
-    const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    return json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+
+    const models = Array.from(
+      new Set([byok.model?.trim() || 'gemini-4-hydrogen', ...GEMINI_FALLBACK_MODELS])
+    );
+
+    let lastError = 'All Gemini models failed.';
+    for (const modelId of models) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: 'user', parts }],
+            generationConfig: { responseMimeType: 'application/json' },
+          }),
+        });
+
+        if (res.ok) {
+          const json = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+          if (text.trim()) return text;
+          lastError = `Gemini (${modelId}) returned empty text.`;
+          continue;
+        }
+
+        const msg = await parseErrorMessage(res);
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(`Invalid Gemini API key: ${msg}`);
+        }
+        lastError = `Gemini (${modelId}): ${msg}`;
+        continue;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('Invalid Gemini API key')) {
+          throw err;
+        }
+        lastError = err instanceof Error ? err.message : 'Network error calling Gemini.';
+        continue;
+      }
+    }
+    throw new Error(lastError);
   }
 
   const content: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
@@ -100,7 +148,7 @@ async function callByokVision(args: {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${byok.apiKey.trim()}`,
+      Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
       model: byok.model || 'gpt-4o-mini',
@@ -161,7 +209,7 @@ export async function extractNotesFromPhotos(args: {
   const raw = await callByokVision({
     byok: args.byok,
     systemPrompt:
-      'Extract clean study notes as strict JSON: { extractedTopics: [{title, summary, pageRef}], keyFormulas: [], keyDefinitions: [], legibilityWarnings: [] }',
+      'Extract clean study notes as strict JSON only: { "extractedTopics": [{"title":"", "summary":"", "pageRef":""}], "keyFormulas": [], "keyDefinitions": [], "legibilityWarnings": [] }',
     userPrompt: `Extract notes for subject "${args.subject}" from these ${images.length} photo(s).`,
     images,
   });
@@ -220,16 +268,51 @@ export async function generateTestPaper(args: {
     return (await res.json()) as TestPaper;
   }
 
+  const promptWithoutImages = { ...payload, images: undefined };
   const raw = await callByokVision({
     byok: args.byok,
-    systemPrompt:
-      'You are an exam paper setter for TEST YOURSELF. Return strict JSON matching TestPaper schema with exact requestedTotalMarks, 4-option MCQs, and markingPoints summing to question.marks.',
-    userPrompt: JSON.stringify(payload),
+    systemPrompt: `You are a senior school/board exam paper setter for TEST YOURSELF.
+Return STRICT JSON ONLY (no markdown fences) matching this exact schema:
+{
+  "title": "string",
+  "examSubtitle": "string",
+  "subject": "string",
+  "classLevel": "string",
+  "generalInstructions": ["string"],
+  "sections": [{ "id": "sec-a", "code": "A", "title": "string", "instructions": "string", "questionType": "MCQ" }],
+  "questions": [{
+    "id": "q-1",
+    "number": 1,
+    "sectionId": "sec-a",
+    "type": "MCQ|ASSERTION_REASON|ONE_WORD|FILL_BLANK|TRUE_FALSE|SHORT_QA|LONG_QA|NUMERICAL|CASE_STUDY",
+    "marks": 1,
+    "topicTag": "string",
+    "difficultyTag": "EASY|STANDARD|HARD",
+    "questionText": "string",
+    "options": ["A","B","C","D"],
+    "correctOptionIndex": 0,
+    "correctAnswer": "string",
+    "markingPoints": [{ "point": "string", "marks": 1 }]
+  }]
+}
+Ensure sum(question.marks) === ${args.requestedTotalMarks} exactly and every MCQ has 4 distinct options.`,
+    userPrompt: JSON.stringify(promptWithoutImages),
     images: payload.images,
   });
+
   const parsed = safeParseJson<Partial<TestPaper>>(raw);
   const now = new Date().toISOString();
-  const questions = (parsed.questions ?? []).map((q, idx) => ({ ...q, id: q.id || `q-${idx + 1}`, number: idx + 1 }));
+  const questions = (parsed.questions ?? []).map((q, idx) => ({
+    ...q,
+    id: q.id || `q-${idx + 1}`,
+    number: idx + 1,
+    marks: Number(q.marks) || 1,
+    markingPoints:
+      Array.isArray(q.markingPoints) && q.markingPoints.length > 0
+        ? q.markingPoints
+        : [{ point: 'Complete accurate answer', marks: Number(q.marks) || 1 }],
+  }));
+
   return {
     id: `paper-${Date.now()}`,
     title: parsed.title || args.title,
@@ -241,11 +324,11 @@ export async function generateTestPaper(args: {
     difficulty: args.difficulty,
     sourceMode: args.sourceMode,
     requestedTotalMarks: args.requestedTotalMarks,
-    computedTotalMarks: questions.reduce((s, q) => s + Number(q.marks || 0), 0),
+    computedTotalMarks: Math.round(questions.reduce((s, q) => s + q.marks, 0) * 100) / 100,
     durationMinutes: args.durationMinutes,
     negativeMarkingPerWrongMcq: args.negativeMarkingPerWrongMcq,
     generalInstructions: parsed.generalInstructions ?? ['All questions are compulsory.'],
-    sections: parsed.sections ?? [],
+    sections: parsed.sections ?? [{ id: 'sec-a', code: 'A', title: 'Questions', instructions: 'Attempt all.', questionType: 'MIXED' }],
     questions,
     sourceNotesSummary: parsed.sourceNotesSummary,
     legibilityWarnings: parsed.legibilityWarnings,
